@@ -107,7 +107,10 @@ as $$
 declare candidate text;
 begin
   candidate := coalesce(nullif(regexp_replace(lower(coalesce(new.raw_user_meta_data->>'username','')), '[^a-z0-9_]', '', 'g'), ''), 'member');
-  candidate := left(candidate, 20) || '_' || left(replace(new.id::text,'-',''),5);
+  candidate := left(candidate, 30);
+  if exists(select 1 from public.user_profiles p where lower(p.username)=lower(candidate)) then
+    candidate := left(candidate, 24) || '_' || left(replace(new.id::text,'-',''),5);
+  end if;
   insert into public.user_profiles(id,username)
   values(new.id,candidate)
   on conflict(id) do nothing;
@@ -154,6 +157,13 @@ alter table public.music_tracks enable row level security;
 alter table public.stories enable row level security;
 alter table public.reels enable row level security;
 
+-- SECURITY DEFINER avoids recursive RLS checks when policies inspect membership.
+create or replace function public.rays_is_conversation_member(check_conversation uuid, check_user uuid default auth.uid())
+returns boolean language sql stable security definer set search_path=public
+as $ select exists(select 1 from public.conversation_members where conversation_id=check_conversation and user_id=check_user) $;
+revoke all on function public.rays_is_conversation_member(uuid,uuid) from public;
+grant execute on function public.rays_is_conversation_member(uuid,uuid) to authenticated;
+
 drop policy if exists "profiles are visible to members" on public.user_profiles;
 create policy "profiles are visible to members" on public.user_profiles for select to authenticated using(true);
 drop policy if exists "members create their profile" on public.user_profiles;
@@ -186,14 +196,12 @@ create policy "authors delete comments" on public.comments for delete to authent
 
 drop policy if exists "members read their conversations" on public.conversations;
 create policy "members read their conversations" on public.conversations for select to authenticated
-using(exists(select 1 from public.conversation_members m where m.conversation_id=id and m.user_id=auth.uid()));
+using(public.rays_is_conversation_member(id,auth.uid()));
 drop policy if exists "members read conversation membership" on public.conversation_members;
-create policy "members read conversation membership" on public.conversation_members for select to authenticated using(
-  exists(select 1 from public.conversation_members own where own.conversation_id=conversation_id and own.user_id=auth.uid())
-);
+create policy "members read conversation membership" on public.conversation_members for select to authenticated using(public.rays_is_conversation_member(conversation_id,auth.uid()));
 drop policy if exists "members read conversation messages" on public.messages;
 create policy "members read conversation messages" on public.messages for select to authenticated using(
-  exists(select 1 from public.conversation_members m where m.conversation_id=messages.conversation_id and m.user_id=auth.uid())
+  public.rays_is_conversation_member(messages.conversation_id,auth.uid())
 );
 drop policy if exists "members send their own messages" on public.messages;
 create policy "members send their own messages" on public.messages for insert to authenticated with check(
